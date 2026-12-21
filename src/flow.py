@@ -173,6 +173,27 @@ def stocker_postgis(items):
 
 
 # ------------------------------------------------------------ 7. Carte Leafmap
+def courbe(d, pid):
+    """Graphique Vega-Lite de la courbe NDVI d'une parcelle (affiché dans la popup)."""
+    valeurs = [{"date": t.strftime("%Y-%m-%d"), "ndvi": round(float(v), 3)}
+               for t, v in zip(d.date, d.ndvi_moyen)]
+    spec = {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "title": f"Parcelle {pid} : NDVI avril-octobre 2026",
+        "width": 320, "height": 160,
+        "data": {"values": valeurs},
+        "mark": {"type": "line", "point": True, "color": "#1a9641"},
+        "encoding": {
+            "x": {"field": "date", "type": "temporal", "title": None},
+            "y": {"field": "ndvi", "type": "quantitative", "title": "NDVI",
+                  "scale": {"domain": [-0.2, 1]}},
+        },
+    }
+    popup = folium.Popup(max_width=420)
+    folium.VegaLite(spec, width=380, height=230).add_to(popup)
+    return popup
+
+
 @task
 def carte(df):
     df = df.copy()
@@ -181,22 +202,29 @@ def carte(df):
     df["mois"] = df.date.dt.to_period("M")
     dates = (df.groupby(["mois", "date"]).size().reset_index(name="n")
                .sort_values("n").groupby("mois").tail(1).sort_values("date").date)
+    series = {pid: d.sort_values("date") for pid, d in df.groupby("parcelle_id")}
 
     cmap = bcm.LinearColormap(["#a50026", "#fdae61", "#ffffbf", "#a6d96a", "#006837"],
                               vmin=0, vmax=1, caption="NDVI moyen par parcelle")
     m = leafmap.Map(center=[(BBOX[1] + BBOX[3]) / 2, (BBOX[0] + BBOX[2]) / 2], zoom=14)
     m.add_basemap("SATELLITE")
+
     for i, d in enumerate(dates):
         sub = parc.merge(df[df.date == d][["parcelle_id", "ndvi_moyen"]], on="parcelle_id")
         sub["ndvi_moyen"] = sub.ndvi_moyen.round(3)
         fg = folium.FeatureGroup(name=f"NDVI {d:%d %b %Y}", show=(i == len(dates) // 2))
-        folium.GeoJson(
-            sub.to_json(),
-            style_function=lambda f: {"fillColor": cmap(max(0, f["properties"]["ndvi_moyen"])),
-                                      "color": "white", "weight": 2, "fillOpacity": 0.8},
-            tooltip=folium.GeoJsonTooltip(["parcelle_id", "ndvi_moyen"], aliases=["Parcelle", "NDVI"]),
-        ).add_to(fg)
+        for j in range(len(sub)):
+            pid = sub.parcelle_id.iloc[j]
+            folium.GeoJson(
+                sub.iloc[[j]].to_json(),
+                style_function=lambda f: {"fillColor": cmap(max(0, f["properties"]["ndvi_moyen"])),
+                                          "color": "white", "weight": 2, "fillOpacity": 0.8},
+                tooltip=folium.GeoJsonTooltip(["parcelle_id", "ndvi_moyen"],
+                                              aliases=["Parcelle", "NDVI"]),
+                popup=courbe(series[pid], pid),
+            ).add_to(fg)
         fg.add_to(m)
+
     cmap.add_to(m)
     folium.LayerControl(collapsed=False).add_to(m)
     sortie = os.path.join(RACINE, "carte_finale.html")
