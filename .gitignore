@@ -3,3 +3,4 @@ data/
 *.duckdb
 .ipynb_checkpoints/
 __pycache__/
+!data/parcelles.geojson
