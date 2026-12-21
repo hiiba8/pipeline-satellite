@@ -1,6 +1,6 @@
 """Pipeline d'imagerie satellite agricole (Groupe 20).
 
-STAC -> Dask -> NDVI par parcelle -> DuckDB + PostGIS -> carte Leafmap, orchestré par Prefect.
+STAC -> Dask -> NDVI par parcelle -> DuckDB + PostGIS -> alertes -> carte Leafmap, orchestré par Prefect.
 Lancer une fois :        python src/flow.py
 Planifier chaque jour :  python src/flow.py --serve
 """
@@ -172,6 +172,43 @@ def stocker_postgis(items):
     print(f"PostGIS : parcelles + {len(items)} items STAC")
 
 
+# ------------------------------------------------------- 6 bis. Alertes
+@task
+def detecter_alertes(df):
+    """Compare chaque parcelle aux autres : retard de croissance ou vigueur plus faible."""
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    stats = df.groupby("parcelle_id").agg(ndvi_max=("ndvi_moyen", "max"))
+    # date de « montée » : premier jour où le NDVI dépasse 0,5 (le riz couvre le sol)
+    stats["date_montee"] = df[df.ndvi_moyen >= 0.5].groupby("parcelle_id").date.min()
+    stats = stats.reset_index()
+
+    retard = (stats.date_montee - stats.date_montee.median()).dt.days
+    ecart = stats.ndvi_max - stats.ndvi_max.median()
+    stats["retard_jours"] = retard
+    stats["ecart_ndvi"] = ecart.round(3)
+
+    motifs = []
+    for r, e in zip(retard, ecart):
+        m = []
+        if pd.notna(r) and r >= 14:
+            m.append(f"croissance en retard de {int(r)} jours")
+        if e <= -0.1:
+            m.append(f"NDVI max inférieur de {-e:.2f} à la médiane")
+        motifs.append(" ; ".join(m))
+    stats["motif"] = motifs
+    alertes = stats[stats.motif != ""].reset_index(drop=True)
+
+    with duckdb.connect(f"{DATA}/pipeline.duckdb") as con:
+        con.register("alertes_df", alertes)
+        con.execute("CREATE OR REPLACE TABLE alertes AS SELECT *, current_date AS date_detection FROM alertes_df")
+    for _, a in alertes.iterrows():
+        print(f"⚠️ ALERTE {a.parcelle_id} : {a.motif}")
+    if alertes.empty:
+        print("Aucune alerte")
+    return alertes
+
+
 # ------------------------------------------------------------ 7. Carte Leafmap
 def courbe(d, pid):
     """Graphique Vega-Lite de la courbe NDVI d'une parcelle (affiché dans la popup)."""
@@ -195,7 +232,8 @@ def courbe(d, pid):
 
 
 @task
-def carte(df):
+def carte(df, alertes):
+    en_alerte = set(alertes.parcelle_id)
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
     parc = gpd.read_file(f"{DATA}/parcelles.geojson").to_crs(4326)
@@ -213,12 +251,15 @@ def carte(df):
         sub = parc.merge(df[df.date == d][["parcelle_id", "ndvi_moyen"]], on="parcelle_id")
         sub["ndvi_moyen"] = sub.ndvi_moyen.round(3)
         fg = folium.FeatureGroup(name=f"NDVI {d:%d %b %Y}", show=(i == len(dates) // 2))
-        for j in range(len(sub)):
+        for j in range(len(sub)):                    # une forme par parcelle, avec sa courbe
             pid = sub.parcelle_id.iloc[j]
             folium.GeoJson(
                 sub.iloc[[j]].to_json(),
-                style_function=lambda f: {"fillColor": cmap(max(0, f["properties"]["ndvi_moyen"])),
-                                          "color": "white", "weight": 2, "fillOpacity": 0.8},
+                style_function=lambda f: {
+                    "fillColor": cmap(max(0, f["properties"]["ndvi_moyen"])),
+                    "color": "red" if f["properties"]["parcelle_id"] in en_alerte else "white",
+                    "weight": 4 if f["properties"]["parcelle_id"] in en_alerte else 2,
+                    "fillOpacity": 0.8},
                 tooltip=folium.GeoJsonTooltip(["parcelle_id", "ndvi_moyen"],
                                               aliases=["Parcelle", "NDVI"]),
                 popup=courbe(series[pid], pid),
@@ -241,7 +282,8 @@ def pipeline(bbox=BBOX, periode="2026-04-01/2026-10-31"):
     controle_qualite(df)
     stocker_duckdb()
     stocker_postgis(items)
-    carte(df)
+    alertes = detecter_alertes(df)
+    carte(df, alertes)
 
 
 if __name__ == "__main__":
